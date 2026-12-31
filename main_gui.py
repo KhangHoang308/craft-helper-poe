@@ -5,6 +5,7 @@ import customtkinter as ctk
 
 from config import CURRENT_LEAGUE, METAMOD_WEAPON_COST_TEXT
 from market_api import fetch_poe_ninja_prices
+from currency_flip import calculate_manual_flip, scan_currency_arbitrage, watch_currency_loop
 from item_parser import parse_item_and_report
 from patch_radar import check_patch_notes_gui
 from ocr_overlay import PoEOCROverlay
@@ -17,15 +18,18 @@ class PoECraftSuiteApp(ctk.CTk):
     def __init__(self):
         super().__init__()
         self.title(f"PoE Craft Suite — {CURRENT_LEAGUE}")
-        self.geometry("1080x680")
-        self.minsize(920, 580)
+        self.geometry("1120x690")
+        self.minsize(960, 600)
 
         self.market_cache = []
+        self.flip_stop_event = threading.Event()
+        self.flip_watching = False
+
         self.grid_columnconfigure(1, weight=1)
         self.grid_rowconfigure(0, weight=1)
 
         # Sidebar
-        self.sidebar = ctk.CTkFrame(self, width=220, corner_radius=0)
+        self.sidebar = ctk.CTkFrame(self, width=225, corner_radius=0)
         self.sidebar.grid(row=0, column=0, sticky="nsew")
         self.sidebar.grid_rowconfigure(10, weight=1)
 
@@ -35,6 +39,7 @@ class PoECraftSuiteApp(ctk.CTk):
 
         nav_items = [
             ("📈 Thị trường (poe.ninja)", "market"),
+            ("💱 Flip Currency (Demand)", "flip"),
             ("💰 Tính ROI & Chi phí", "roi"),
             ("🔍 Tạo Regex Stash", "regex"),
             ("💎 Phân tích đồ (Ctrl+Alt+C)", "parser"),
@@ -57,6 +62,7 @@ class PoECraftSuiteApp(ctk.CTk):
 
         self.frames = {}
         self.build_market_frame()
+        self.build_flip_frame()
         self.build_roi_frame()
         self.build_regex_frame()
         self.build_parser_frame()
@@ -69,6 +75,7 @@ class PoECraftSuiteApp(ctk.CTk):
             f.grid_forget()
         self.frames[key].grid(row=0, column=0, sticky="nsew", padx=16, pady=16)
 
+    # --- TAB 1: THỊ TRƯỜNG ---
     def build_market_frame(self):
         frame = ctk.CTkFrame(self.container, fg_color="transparent")
         frame.grid_columnconfigure(0, weight=1)
@@ -131,6 +138,119 @@ class PoECraftSuiteApp(ctk.CTk):
         for it in shown[:100]:
             self.tree.insert("", "end", values=(it["name"], it["count"], f"{it['chaos']:.2f}"))
 
+    # --- TAB 2: FLIP CURRENCY ---
+    def build_flip_frame(self):
+        frame = ctk.CTkFrame(self.container, fg_color="transparent")
+        frame.grid_columnconfigure(0, weight=1)
+        frame.grid_rowconfigure(3, weight=1)
+
+        ctk.CTkLabel(frame, text="💱 Flip Currency (Ưu tiên Demand → Lệch → Gold)", font=ctk.CTkFont(size=20, weight="bold")).grid(row=0, column=0, sticky="w", pady=(0, 8))
+
+        calc_box = ctk.CTkFrame(frame)
+        calc_box.grid(row=1, column=0, sticky="ew", pady=(0, 10))
+        self.flip_buy = ctk.CTkEntry(calc_box, width=115, placeholder_text="Mua (Chaos/unit)")
+        self.flip_buy.pack(side="left", padx=5, pady=8)
+        self.flip_sell = ctk.CTkEntry(calc_box, width=115, placeholder_text="Bán (Chaos/unit)")
+        self.flip_sell.pack(side="left", padx=5)
+        self.flip_qty = ctk.CTkEntry(calc_box, width=90, placeholder_text="Số lượng")
+        self.flip_qty.insert(0, "100")
+        self.flip_qty.pack(side="left", padx=5)
+        self.flip_div = ctk.CTkEntry(calc_box, width=105, placeholder_text="1 Div = ? c")
+        self.flip_div.insert(0, "150")
+        self.flip_div.pack(side="left", padx=5)
+        self.flip_gold = ctk.CTkEntry(calc_box, width=105, placeholder_text="Phí Gold (tuỳ)")
+        self.flip_gold.pack(side="left", padx=5)
+        ctk.CTkButton(calc_box, text="Tính Flip", width=95, command=self.run_manual_flip).pack(side="left", padx=6)
+
+        self.flip_res_lbl = ctk.CTkLabel(frame, text="Nhập giá Mua / Bán thực tế trên Faustus rồi bấm 'Tính Flip'.", text_color="#4fc3f7")
+        self.flip_res_lbl.grid(row=2, column=0, sticky="w", pady=(0, 8))
+
+        cols = ("name", "sl", "buy", "sell", "spread", "gold", "c_per_gold")
+        self.flip_tree = ttk.Treeview(frame, columns=cols, show="headings")
+        self.flip_tree.heading("name", text="Currency")
+        self.flip_tree.heading("sl", text="Demand (SL)")
+        self.flip_tree.heading("buy", text="Mua (-5%)")
+        self.flip_tree.heading("sell", text="Bán (+5%)")
+        self.flip_tree.heading("spread", text="Lệch/unit")
+        self.flip_tree.heading("gold", text="Gold (est)")
+        self.flip_tree.heading("c_per_gold", text="Chaos/Gold")
+        self.flip_tree.column("name", width=210)
+        self.flip_tree.column("sl", width=95, anchor="center")
+        self.flip_tree.column("buy", width=85, anchor="e")
+        self.flip_tree.column("sell", width=85, anchor="e")
+        self.flip_tree.column("spread", width=90, anchor="e")
+        self.flip_tree.column("gold", width=80, anchor="center")
+        self.flip_tree.column("c_per_gold", width=95, anchor="e")
+        self.flip_tree.grid(row=3, column=0, sticky="nsew")
+
+        bar = ctk.CTkFrame(frame)
+        bar.grid(row=4, column=0, sticky="ew", pady=(8, 0))
+        ctk.CTkButton(bar, text="Quét tỷ giá poe.ninja", command=self.load_flip_table).pack(side="left", padx=6, pady=6)
+        self.flip_watch_btn = ctk.CTkButton(
+            bar, text="📡 Bật báo Discord (5 phút)", fg_color="#2e7d32", hover_color="#1b5e20",
+            command=self.toggle_flip_watch,
+        )
+        self.flip_watch_btn.pack(side="left", padx=6, pady=6)
+        self.flip_status = ctk.CTkLabel(bar, text="Kết quả sắp xếp theo Demand (SL) cao nhất trước.", text_color="#aaaaaa")
+        self.flip_status.pack(side="left", padx=8)
+        self.frames["flip"] = frame
+
+    def run_manual_flip(self):
+        try:
+            buy_c = float(self.flip_buy.get() or 0)
+            sell_c = float(self.flip_sell.get() or 0)
+            qty = float(self.flip_qty.get() or 0)
+            div_rate = float(self.flip_div.get() or 150)
+            gold = float(self.flip_gold.get() or 0)
+        except ValueError:
+            messagebox.showerror("Lỗi", "Vui lòng chỉ nhập số!")
+            return
+        r = calculate_manual_flip(buy_c, sell_c, div_rate, qty, gold)
+        gold_txt = f" | Hiệu suất Gold: {r['c_per_gold']:.2f} c/Gold" if gold > 0 else ""
+        color = "#00e676" if r["profit_c"] > 0 else "#ff5252"
+        self.flip_res_lbl.configure(
+            text=f"Vốn: {r['cost_c']:.0f} c | Thu về: {r['rev_c']:.0f} c | LÃI RÒNG: {r['profit_c']:+.1f} c ({r['profit_div']:+.2f} Div) | ROI: {r['roi']:+.1f}%{gold_txt}",
+            text_color=color,
+        )
+
+    def load_flip_table(self):
+        lg = self.league_entry.get().strip() or CURRENT_LEAGUE
+        self.flip_status.configure(text=f"Đang quét tỷ giá Currency ({lg})...")
+
+        def worker():
+            div_rate, rows = scan_currency_arbitrage(lg)
+            def update_ui():
+                if div_rate > 0:
+                    self.flip_div.delete(0, "end")
+                    self.flip_div.insert(0, f"{div_rate:.1f}")
+                self.flip_tree.delete(*self.flip_tree.get_children())
+                for it in rows[:60]:
+                    self.flip_tree.insert("", "end", values=(
+                        it["name"], it["count"], f"{it['buy_target']:.2f} c",
+                        f"{it['sell_target']:.2f} c", f"{it['spread_c']:.2f} c",
+                        f"{it['est_gold']}", f"{it['c_per_gold']:.2f}",
+                    ))
+                self.flip_status.configure(text=f"Xong! 1 Divine ≈ {div_rate:.1f} Chaos ({len(rows)} loại Currency).")
+            self.after(0, update_ui)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def toggle_flip_watch(self):
+        if not self.flip_watching:
+            lg = self.league_entry.get().strip() or CURRENT_LEAGUE
+            self.flip_stop_event.clear()
+            self.flip_watching = True
+            self.flip_watch_btn.configure(text="⏹ Dừng báo Discord", fg_color="#c62828", hover_color="#8e0000")
+            self.flip_status.configure(text=f"Đang theo dõi {lg} mỗi 5 phút...")
+            def log_cb(msg):
+                self.after(0, lambda m=msg: self.flip_status.configure(text=m.strip()))
+            threading.Thread(target=watch_currency_loop, args=(self.flip_stop_event, log_cb, lg, 300, 3.0), daemon=True).start()
+        else:
+            self.flip_stop_event.set()
+            self.flip_watching = False
+            self.flip_watch_btn.configure(text="📡 Bật báo Discord (5 phút)", fg_color="#2e7d32", hover_color="#1b5e20")
+            self.flip_status.configure(text="Đang dừng theo dõi...")
+
+    # --- TAB 3: TÍNH ROI ---
     def build_roi_frame(self):
         frame = ctk.CTkFrame(self.container, fg_color="transparent")
         ctk.CTkLabel(frame, text="💰 Máy tính Chi phí Craft & ROI", font=ctk.CTkFont(size=20, weight="bold")).pack(anchor="w", pady=(0, 8))
@@ -175,6 +295,7 @@ class PoECraftSuiteApp(ctk.CTk):
         self.roi_result.delete("1.0", "end")
         self.roi_result.insert("1.0", f"• Tổng vốn dự kiến : {total:.2f} Divine\n• Giá bán dự kiến  : {s:.2f} Divine\n• Lãi / Lỗ ròng    : {profit:+.2f} Divine\n• ROI              : {roi:+.1f}%\n\n-> Đánh giá: {verdict}")
 
+    # --- TAB 4: REGEX ---
     def build_regex_frame(self):
         frame = ctk.CTkFrame(self.container, fg_color="transparent")
         ctk.CTkLabel(frame, text="🔍 Tạo Regex lọc Stash Tab", font=ctk.CTkFont(size=20, weight="bold")).pack(anchor="w", pady=(0, 8))
@@ -209,6 +330,7 @@ class PoECraftSuiteApp(ctk.CTk):
             self.clipboard_clear()
             self.clipboard_append(txt)
 
+    # --- TAB 5: PHÂN TÍCH ĐỒ ---
     def build_parser_frame(self):
         frame = ctk.CTkFrame(self.container, fg_color="transparent")
         frame.grid_columnconfigure((0, 1), weight=1)
@@ -241,6 +363,7 @@ class PoECraftSuiteApp(ctk.CTk):
         self.parser_out.delete("1.0", "end")
         self.parser_out.insert("1.0", parse_item_and_report(raw, c, s))
 
+    # --- TAB 6: GỢI Ý CLUSTER JEWEL ---
     def build_cluster_frame(self):
         frame = ctk.CTkFrame(self.container, fg_color="transparent")
         ctk.CTkLabel(frame, text="💠 Gợi ý Cluster Jewel an toàn dễ bán", font=ctk.CTkFont(size=20, weight="bold")).pack(anchor="w", pady=(0, 10))
@@ -260,6 +383,7 @@ class PoECraftSuiteApp(ctk.CTk):
         box.configure(state="disabled")
         self.frames["cluster"] = frame
 
+    # --- TAB 7: PATCH RADAR ---
     def build_patch_frame(self):
         frame = ctk.CTkFrame(self.container, fg_color="transparent")
         ctk.CTkLabel(frame, text="📡 Radar Patch Notes -> Discord", font=ctk.CTkFont(size=20, weight="bold")).pack(anchor="w", pady=(0, 10))

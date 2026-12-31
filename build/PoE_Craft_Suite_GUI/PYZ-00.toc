@@ -797,6 +797,7 @@
    'PYMODULE'),
   ('ctypes.util', 'C:\\Python315\\Lib\\ctypes\\util.py', 'PYMODULE'),
   ('ctypes.wintypes', 'C:\\Python315\\Lib\\ctypes\\wintypes.py', 'PYMODULE'),
+  ('currency_flip', 'F:\\New folder\\tool-craft\\currency_flip.py', 'PYMODULE'),
   ('customtkinter',
    'F:\\New '
    'folder\\tool-craft\\.venv\\Lib\\site-packages\\customtkinter\\__init__.py',
